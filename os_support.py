@@ -22,7 +22,8 @@ if IS_LINUX and getattr(sys, "frozen", False):
 
 # Extra Popen arguments for running configured commands
 if IS_WINDOWS:
-    COMMAND_POPEN_ARGS = {}
+    # Without this, one undecodable byte of output fails the whole request
+    COMMAND_POPEN_ARGS = {"errors": "replace"}
 else:
     COMMAND_POPEN_ARGS = {
         # Own process group, so a timeout can kill the shell and its children
