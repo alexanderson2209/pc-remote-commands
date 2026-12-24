@@ -1,10 +1,11 @@
 import os
+import secrets
 import sys
 from pydantic import BaseModel
 import yaml
 import threading
 import subprocess
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException
 import uvicorn
 from pystray import Icon, MenuItem, Menu
 from PIL import Image
@@ -19,6 +20,9 @@ config = None
 auth_key = None
 allowed_commands = None
 tv = None
+
+# Keys published in this repo, so never safe to run with
+PUBLIC_AUTH_KEYS = {"supersecretkey", "change-me"}
 
 
 def is_running_as_exe():
@@ -49,11 +53,22 @@ def load_server_config():
         return yaml.safe_load(f)
 
 
+def validate_auth_key(key):
+    """Reject keys that would leave the server effectively unprotected"""
+    if not isinstance(key, str) or not key.strip() or key in PUBLIC_AUTH_KEYS:
+        raise ValueError(
+            "Set server.auth_key in config.yaml to a private, quoted string "
+            "(it is currently blank, not a string, or a published default)."
+        )
+    return key
+
+
 def initialize():
     """Initialize global state from config"""
     global config, auth_key, allowed_commands, tv
-    config = load_server_config()
-    auth_key = config["server"]["auth_key"]
+    new_config = load_server_config()
+    auth_key = validate_auth_key(new_config["server"]["auth_key"])
+    config = new_config
     allowed_commands = config["commands"]
 
     tv = TVController(
@@ -62,6 +77,16 @@ def initialize():
         config["server"]["pc_desk_profile"],
         config["server"]["pc_tv_input_label"],
     )
+
+
+def require_auth(x_auth_key: str | None = Header(default=None)):
+    """Reject requests without the configured X-Auth-Key header"""
+    if (
+        not auth_key
+        or x_auth_key is None
+        or not secrets.compare_digest(x_auth_key.encode(), auth_key.encode())
+    ):
+        raise HTTPException(status_code=401, detail="Unauthorized")
 
 
 @app.get("/")
@@ -73,28 +98,21 @@ class CopyRequest(BaseModel):
     text: str
 
 
-@app.post("/clipboard")
+@app.post("/clipboard", dependencies=[Depends(require_auth)])
 async def to_clipboard(request: CopyRequest):
     copy_to_clipboard(request.text)
     return {"status": "success", "message": "Copied to PC clipboard"}
 
 
-@app.get("/clipboard")
+@app.get("/clipboard", dependencies=[Depends(require_auth)])
 async def from_clipboard():
     clipboard_contents: str = retrieve_from_clipboard()
     return {"status": "success", "clipboard_contents": clipboard_contents}
 
 
-@app.post("/run/{command_name}")
-async def run_command(command_name: str, request: Request):
+@app.post("/run/{command_name}", dependencies=[Depends(require_auth)])
+async def run_command(command_name: str):
     """Endpoint to execute allowed commands"""
-    global config, auth_key, allowed_commands
-
-    # Validate auth key
-    client_key = request.headers.get("X-Auth-Key")
-    if client_key != auth_key:
-        raise HTTPException(status_code=401, detail="Unauthorized")
-
     # Find command config
     cmd_config = allowed_commands.get(command_name)
 

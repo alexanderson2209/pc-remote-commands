@@ -214,3 +214,4 @@ __marimo__/
 tv-config.json
 errors.txt
 logs.txt
+/config.yaml

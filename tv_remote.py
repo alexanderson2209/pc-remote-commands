@@ -65,6 +65,8 @@ class TVController:
         self.pc_desk_profile = pc_desk_profile
         self.pc_tv_input_label = pc_tv_input_label
         self.store = load_config()
+        # TV input to restore in switch_pc_back; set by switch_pc_to_tv
+        self.previous_source = None
 
         # self.open_tv_connection()
         self.save()
@@ -79,12 +81,12 @@ class TVController:
                     print("Please accept the connection on the TV!")
                 elif status == WebOSClient.REGISTERED:
                     print("Registration successful!")
+                    self.save()  # keep the pairing key across restarts
             connected = True
             self.media = MediaControl(self.client)
             self.app = ApplicationControl(self.client)
             self.source_control = SourceControl(self.client)
             self.sources: List[InputSource] = self.source_control.list_sources()
-            self.current_source = self.get_current_source()
         except Exception as e:
             print("Connection timed out")
             connected = False
@@ -105,16 +107,27 @@ class TVController:
 
     def switch_pc_to_tv(self):
         self.open_tv_connection()
-        # Storing current source so we can switch back later
-        self.current_source = self.get_current_source()
-        self.source_control.set_source(self.get_pc_source())
+        pc_source = self.get_pc_source()
+        current_source = self.get_current_source()
+        # Remember the input to switch back to, unless we're already on the PC
+        if current_source["id"] != pc_source["id"]:
+            self.previous_source = current_source
+        self.source_control.set_source(pc_source)
         time.sleep(4)
         switch_to_tv_profile(self.pc_tv_profile)
 
     def switch_pc_back(self):
-        self.open_tv_connection()
+        # Restore the monitors first so an unreachable TV can't block it
         switch_to_tv_profile(self.pc_desk_profile)
-        self.source_control.set_source(self.current_source)
+        if self.previous_source is None:
+            print("No previous TV input to restore")
+            return
+        try:
+            if self.open_tv_connection():
+                self.source_control.set_source(self.previous_source)
+                self.previous_source = None
+        except Exception as e:
+            print(f"Could not restore TV input: {e}")
 
     def save(self):
         save_config(self.store)

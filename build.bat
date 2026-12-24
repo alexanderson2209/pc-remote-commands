@@ -54,7 +54,11 @@ echo Building exe with PyInstaller...
 pyinstaller --onefile --windowed --hidden-import=plyer.platforms.win.notification --icon="static\icon.ico" --add-data "static;static" --add-data "3rd-party;3rd-party" --name "%EXE_NAME%" server.py
 
 echo Copying config.yaml to dist folder...
-copy config.yaml dist\
+if exist config.yaml (
+    copy config.yaml dist\
+) else (
+    copy config.example.yaml dist\config.yaml
+)
 
 echo Done! Built dist\%EXE_NAME%.exe
 pause
