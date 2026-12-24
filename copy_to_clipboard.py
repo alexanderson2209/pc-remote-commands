@@ -1,7 +1,8 @@
 import threading
 
 import pyperclip
-from plyer import notification
+
+from os_support import notify
 
 # Requests run in parallel threads, but only one can hold the clipboard
 _clipboard_lock = threading.Lock()
@@ -16,7 +17,7 @@ def copy_to_clipboard(text: str):
     with _clipboard_lock:
         pyperclip.copy(text)
 
-    notification.notify(
+    notify(
         title="Copied to Clipboard",
         message=f"{_describe(text)} copied.",
         app_name="Clipboard Utility",
@@ -29,7 +30,7 @@ def retrieve_from_clipboard() -> str:
     with _clipboard_lock:
         content = pyperclip.paste() or ""
 
-    notification.notify(
+    notify(
         title="Clipboard Retrieved",
         message=f"{_describe(content)} sent to a remote device.",
         app_name="Clipboard Utility",

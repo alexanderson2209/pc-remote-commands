@@ -1,0 +1,27 @@
+server:
+  host: 0.0.0.0
+  port: 8000
+  auth_key: "change-me"  # required: the server refuses to start until you set your own
+
+
+# The app does not see your shell's PATH, so use full paths for tools you
+# installed yourself, e.g. /opt/homebrew/bin/<tool>.
+#
+# macOS asks for permission the first time shutdown or restart runs, so try them
+# once while you are at the Mac.
+commands:
+  shutdown:
+    description: "Shutdown the computer"
+    command: "osascript -e 'tell application \"System Events\" to shut down'"
+  restart:
+    description: "Restart the computer"
+    command: "osascript -e 'tell application \"System Events\" to restart'"
+  sleep:
+    description: "Put the computer to sleep"
+    command: "pmset sleepnow"
+  say_hello:
+    description: "Print hello in the console"
+    command: "echo Hello from server!"
+  ls:
+    description: "ls"
+    command: "ls"

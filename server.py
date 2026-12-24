@@ -1,5 +1,6 @@
 import os
 import secrets
+import shutil
 import sys
 from pydantic import BaseModel
 import yaml
@@ -11,8 +12,15 @@ import uvicorn
 from pystray import Icon, MenuItem, Menu
 from PIL import Image
 from pyperclip import PyperclipException
-from plyer import notification
 from copy_to_clipboard import copy_to_clipboard, retrieve_from_clipboard
+from os_support import (
+    COMMAND_POPEN_ARGS,
+    IS_MAC,
+    kill_process_tree,
+    notify,
+    open_folder,
+    show_mac_error,
+)
 
 app = FastAPI()
 
@@ -34,7 +42,11 @@ def is_running_as_exe():
 
 
 def get_base_path():
-    """Return base directory (current script or executable location)"""
+    """Return the directory holding config.yaml and the logs"""
+    if IS_MAC and is_running_as_exe():
+        # Not next to the app: macOS may run a downloaded app from a random
+        # read-only location, and files inside the bundle break its signature
+        return os.path.expanduser("~/Library/Application Support/PC Remote")
     return os.path.dirname(
         sys.executable if is_running_as_exe() else os.path.abspath(__file__)
     )
@@ -52,6 +64,11 @@ def get_icon_folder():
 def load_server_config():
     """Load YAML config from disk"""
     config_path = os.path.join(get_base_path(), "config.yaml")
+    if IS_MAC and is_running_as_exe() and not os.path.exists(config_path):
+        # First run: give the user a file to edit
+        shutil.copyfile(
+            os.path.join(sys._MEIPASS, "config.example.mac.yaml"), config_path
+        )
     with open(config_path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)
 
@@ -134,15 +151,6 @@ def run_command(command_name: str):
     return run_shell_command(cmd_config["command"], command_name)
 
 
-def kill_process_tree(process: subprocess.Popen):
-    """Kill a shell and its children; killing only the shell leaves them running"""
-    subprocess.run(
-        ["taskkill", "/T", "/F", "/PID", str(process.pid)],
-        capture_output=True,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    )
-
-
 def run_shell_command(cmd: str, command_name: str):
     """Run shell command and capture output"""
     process = subprocess.Popen(
@@ -152,6 +160,7 @@ def run_shell_command(cmd: str, command_name: str):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        **COMMAND_POPEN_ARGS,
     )
     try:
         stdout, stderr = process.communicate(timeout=COMMAND_TIMEOUT)
@@ -175,8 +184,8 @@ def run_shell_command(cmd: str, command_name: str):
 
 # === System tray integration ===
 def open_config_folder():
-    """Open config folder in file explorer"""
-    os.startfile(get_base_path())
+    """Open config folder in the file manager"""
+    open_folder(get_base_path())
 
 
 def stop_app(icon_obj, _):
@@ -234,7 +243,7 @@ def start_server():
 
 def notify_startup():
     """Show system notification on startup"""
-    notification.notify(
+    notify(
         title="PC Remote",
         message="Server Started!",
         app_name="PC Remote",
@@ -244,11 +253,20 @@ def notify_startup():
 
 if __name__ == "__main__":
     try:
+        os.makedirs(get_base_path(), exist_ok=True)
         initialize()
         start_server()
         notify_startup()
         run_tray()
     except Exception as e:
-        with open("server_error.log", "a", encoding="utf-8") as f:
+        # A Mac app starts in "/", which is read-only, so use a full path
+        error_log = os.path.join(get_base_path(), "server_error.log")
+        with open(error_log, "a", encoding="utf-8") as f:
             f.write(f"{e}\n")
+        if IS_MAC and is_running_as_exe():
+            show_mac_error(
+                "PC Remote could not start",
+                f"{e}\n\nConfig and logs are in {get_base_path()}",
+            )
+            open_folder(get_base_path())
         raise
