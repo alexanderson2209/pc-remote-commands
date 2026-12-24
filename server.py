@@ -9,12 +9,11 @@ import time
 import subprocess
 from fastapi import Depends, FastAPI, Header, HTTPException
 import uvicorn
-from pystray import Icon, MenuItem, Menu
-from PIL import Image
 from pyperclip import PyperclipException
 from copy_to_clipboard import copy_to_clipboard, retrieve_from_clipboard
 from os_support import (
     COMMAND_POPEN_ARGS,
+    IS_LINUX,
     IS_MAC,
     kill_process_tree,
     notify,
@@ -196,6 +195,10 @@ def stop_app(icon_obj, _):
 
 def run_tray():
     """Start system tray icon"""
+    # Not at the top of the file: on Linux this fails without a display
+    from PIL import Image
+    from pystray import Icon, Menu, MenuItem
+
     menu = Menu(
         MenuItem("Open Config Folder", lambda icon, _: open_config_folder()),
         MenuItem("Exit App", stop_app),
@@ -222,7 +225,7 @@ def redirect_output_to_files():
 
 
 def start_server():
-    """Start FastAPI in a thread and return once it is accepting requests"""
+    """Start FastAPI in a thread and return the thread once it accepts requests"""
     # Must come first: creating uvicorn.Config sets up logging to these streams
     redirect_output_to_files()
 
@@ -239,6 +242,7 @@ def start_server():
                 "Another program, or another copy of PC Remote, may be using it."
             )
         time.sleep(0.1)
+    return thread
 
 
 def notify_startup():
@@ -255,9 +259,13 @@ if __name__ == "__main__":
     try:
         os.makedirs(get_base_path(), exist_ok=True)
         initialize()
-        start_server()
+        server_thread = start_server()
         notify_startup()
-        run_tray()
+        if IS_LINUX:
+            # Runs as a background service: Game Mode has no tray
+            server_thread.join()
+        else:
+            run_tray()
     except Exception as e:
         # A Mac app starts in "/", which is read-only, so use a full path
         error_log = os.path.join(get_base_path(), "server_error.log")

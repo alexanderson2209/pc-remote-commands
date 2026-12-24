@@ -1,23 +1,36 @@
-"""Everything that differs between Windows and macOS lives here."""
+"""Everything that differs between Windows, macOS and Linux (Steam Deck) lives here."""
 
+import json
 import os
 import signal
 import subprocess
 import sys
 
+import pyperclip
+
+IS_WINDOWS = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
+IS_LINUX = sys.platform.startswith("linux")
+
+if IS_LINUX and getattr(sys, "frozen", False):
+    # PyInstaller points this at its own bundled libraries, which can break the
+    # system programs we launch, so put the original value back
+    _original = os.environ.pop("LD_LIBRARY_PATH_ORIG", None)
+    os.environ.pop("LD_LIBRARY_PATH", None)
+    if _original is not None:
+        os.environ["LD_LIBRARY_PATH"] = _original
 
 # Extra Popen arguments for running configured commands
-if IS_MAC:
+if IS_WINDOWS:
+    COMMAND_POPEN_ARGS = {}
+else:
     COMMAND_POPEN_ARGS = {
         # Own process group, so a timeout can kill the shell and its children
         "start_new_session": True,
-        # Apps opened from Finder have no locale set, so don't rely on it
+        # Mac apps and systemd services may have no locale set, so don't rely on it
         "encoding": "utf-8",
         "errors": "replace",
     }
-else:
-    COMMAND_POPEN_ARGS = {}
 
 
 def _osascript(script: str, *args: str, timeout: float | None = None):
@@ -45,11 +58,59 @@ def notify(title: str, message: str, app_name: str, timeout: int):
             pass  # a missed notification must not fail the request
         return
 
+    if IS_LINUX:
+        try:
+            subprocess.run(
+                ["notify-send", "-a", app_name, "-t", str(timeout * 1000)]
+                + ["--", title, message],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # expected in Game Mode, which has no notification service
+        return
+
     from plyer import notification
 
     notification.notify(
         title=title, message=message, app_name=app_name, timeout=timeout
     )
+
+
+def _klipper(method: str, *args: str) -> str | None:
+    """Call KDE's clipboard manager, which only runs in Desktop Mode.
+
+    SteamOS always has busctl, while pyperclip needs tools it may not include.
+    """
+    try:
+        result = subprocess.run(
+            ["busctl", "--user", "--json=short", "--timeout=5", "--", "call"]
+            + ["org.kde.klipper", "/klipper", "org.kde.klipper.klipper", method]
+            + (["s", *args] if args else []),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise pyperclip.PyperclipException(f"Could not reach Klipper: {e}") from e
+    if result.returncode != 0:
+        raise pyperclip.PyperclipException(result.stderr.strip())
+    return json.loads(result.stdout)["data"][0] if result.stdout.strip() else None
+
+
+def write_clipboard(text: str):
+    if IS_LINUX:
+        _klipper("setClipboardContents", text)
+    else:
+        pyperclip.copy(text)
+
+
+def read_clipboard() -> str:
+    if IS_LINUX:
+        return _klipper("getClipboardContents") or ""
+    return pyperclip.paste() or ""
 
 
 def show_mac_error(title: str, message: str):
@@ -71,7 +132,7 @@ def open_folder(path: str):
 
 def kill_process_tree(process: subprocess.Popen):
     """Kill a shell and its children; killing only the shell leaves them running"""
-    if IS_MAC:
+    if not IS_WINDOWS:
         try:
             # start_new_session makes the shell's pid the group id
             os.killpg(process.pid, signal.SIGKILL)

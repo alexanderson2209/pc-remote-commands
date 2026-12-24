@@ -48,6 +48,41 @@ jobs:
         with:
           files: pc-remote.zip
 
+  build-steamdeck:
+    # Its glibc is older than SteamOS's, so the program runs there
+    runs-on: ubuntu-22.04
+    # Avoids jobs trying to create the same release at once
+    needs: build
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.13.5'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Build with PyInstaller
+        run: bash build_steamdeck.sh
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pc-remote-steamdeck
+          path: dist/pc-remote-steamdeck.tar.gz
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        if: github.ref_type == 'tag'
+        with:
+          files: dist/pc-remote-steamdeck.tar.gz
+
   build-mac:
     runs-on: macos-latest
     # Avoids both jobs trying to create the same release at once

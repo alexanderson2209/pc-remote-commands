@@ -1,0 +1,23 @@
+server:
+  host: 0.0.0.0
+  port: 8000
+  auth_key: "change-me"  # the installer replaces this with a random key
+
+
+# Commands run as your own user, without sudo.
+commands:
+  shutdown:
+    description: "Shutdown the Steam Deck"
+    command: "systemctl poweroff"
+  restart:
+    description: "Restart the Steam Deck"
+    command: "systemctl reboot"
+  sleep:
+    description: "Put the Steam Deck to sleep (it can't be woken remotely)"
+    command: "systemctl suspend"
+  say_hello:
+    description: "Print hello in the console"
+    command: "echo Hello from server!"
+  ls:
+    description: "ls"
+    command: "ls"
