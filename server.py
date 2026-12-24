@@ -11,7 +11,6 @@ from pystray import Icon, MenuItem, Menu
 from PIL import Image
 from plyer import notification
 from copy_to_clipboard import copy_to_clipboard, retrieve_from_clipboard
-from tv_remote import TVController
 
 app = FastAPI()
 
@@ -19,7 +18,6 @@ app = FastAPI()
 config = None
 auth_key = None
 allowed_commands = None
-tv = None
 
 # Keys published in this repo, so never safe to run with
 PUBLIC_AUTH_KEYS = {"supersecretkey", "change-me"}
@@ -65,18 +63,11 @@ def validate_auth_key(key):
 
 def initialize():
     """Initialize global state from config"""
-    global config, auth_key, allowed_commands, tv
+    global config, auth_key, allowed_commands
     new_config = load_server_config()
     auth_key = validate_auth_key(new_config["server"]["auth_key"])
     config = new_config
     allowed_commands = config["commands"]
-
-    tv = TVController(
-        config["server"]["tv_ip"],
-        config["server"]["pc_tv_profile"],
-        config["server"]["pc_desk_profile"],
-        config["server"]["pc_tv_input_label"],
-    )
 
 
 def require_auth(x_auth_key: str | None = Header(default=None)):
@@ -125,15 +116,7 @@ async def run_command(command_name: str):
                 status_code=404, detail="Command not found even after reloading config."
             )
 
-    # Handle special TV commands
-    if command_name == "switch_pc_to_tv":
-        tv.switch_pc_to_tv()
-        return {"status": "success", "message": "Switched PC to TV"}
-    elif command_name == "switch_pc_back":
-        tv.switch_pc_back()
-        return {"status": "success", "message": "Switched PC back"}
-    else:
-        return run_shell_command(cmd_config["command"], command_name)
+    return run_shell_command(cmd_config["command"], command_name)
 
 
 def run_shell_command(cmd: str, command_name: str):
