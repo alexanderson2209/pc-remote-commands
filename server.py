@@ -4,11 +4,13 @@ import sys
 from pydantic import BaseModel
 import yaml
 import threading
+import time
 import subprocess
 from fastapi import Depends, FastAPI, Header, HTTPException
 import uvicorn
 from pystray import Icon, MenuItem, Menu
 from PIL import Image
+from pyperclip import PyperclipException
 from plyer import notification
 from copy_to_clipboard import copy_to_clipboard, retrieve_from_clipboard
 
@@ -21,6 +23,9 @@ allowed_commands = None
 
 # Keys published in this repo, so never safe to run with
 PUBLIC_AUTH_KEYS = {"supersecretkey", "change-me"}
+
+COMMAND_TIMEOUT = 30  # seconds before a command is killed
+STARTUP_TIMEOUT = 15  # seconds to wait for the server to start listening
 
 
 def is_running_as_exe():
@@ -90,19 +95,29 @@ class CopyRequest(BaseModel):
 
 
 @app.post("/clipboard", dependencies=[Depends(require_auth)])
-async def to_clipboard(request: CopyRequest):
-    copy_to_clipboard(request.text)
+def to_clipboard(request: CopyRequest):
+    try:
+        copy_to_clipboard(request.text)
+    except PyperclipException as e:
+        raise HTTPException(
+            status_code=500, detail="Could not write to the PC clipboard"
+        ) from e
     return {"status": "success", "message": "Copied to PC clipboard"}
 
 
 @app.get("/clipboard", dependencies=[Depends(require_auth)])
-async def from_clipboard():
-    clipboard_contents: str = retrieve_from_clipboard()
+def from_clipboard():
+    try:
+        clipboard_contents: str = retrieve_from_clipboard()
+    except PyperclipException as e:
+        raise HTTPException(
+            status_code=500, detail="Could not read the PC clipboard"
+        ) from e
     return {"status": "success", "clipboard_contents": clipboard_contents}
 
 
 @app.post("/run/{command_name}", dependencies=[Depends(require_auth)])
-async def run_command(command_name: str):
+def run_command(command_name: str):
     """Endpoint to execute allowed commands"""
     # Find command config
     cmd_config = allowed_commands.get(command_name)
@@ -119,21 +134,43 @@ async def run_command(command_name: str):
     return run_shell_command(cmd_config["command"], command_name)
 
 
+def kill_process_tree(process: subprocess.Popen):
+    """Kill a shell and its children; killing only the shell leaves them running"""
+    subprocess.run(
+        ["taskkill", "/T", "/F", "/PID", str(process.pid)],
+        capture_output=True,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+
+
 def run_shell_command(cmd: str, command_name: str):
     """Run shell command and capture output"""
+    process = subprocess.Popen(
+        cmd,
+        shell=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
     try:
-        result = subprocess.run(
-            cmd, shell=True, capture_output=True, text=True, check=True
-        )
-        return {
-            "status": "success",
-            "message": f"Executed {command_name}",
-            "output": result.stdout.strip(),
-        }
-    except subprocess.CalledProcessError as e:
+        stdout, stderr = process.communicate(timeout=COMMAND_TIMEOUT)
+    except subprocess.TimeoutExpired as e:
+        kill_process_tree(process)
         raise HTTPException(
-            status_code=500, detail=f"Command failed: {e.stderr.strip()}"
+            status_code=504,
+            detail=f"{command_name} timed out after {COMMAND_TIMEOUT} seconds",
         ) from e
+
+    if process.returncode != 0:
+        raise HTTPException(
+            status_code=500, detail=f"Command failed: {stderr.strip()}"
+        )
+    return {
+        "status": "success",
+        "message": f"Executed {command_name}",
+        "output": stdout.strip(),
+    }
 
 
 # === System tray integration ===
@@ -164,10 +201,9 @@ def run_tray():
 
 
 # === FastAPI server in background ===
-def run_server():
-    """Start FastAPI server with Uvicorn"""
+def redirect_output_to_files():
+    """Send logs to files when packaged, since there is no console"""
     if is_running_as_exe():
-        # Redirect logs to file when packaged
         sys.stdout = open(
             os.path.join(get_base_path(), "logs.txt"), "a", encoding="utf-8"
         )
@@ -175,7 +211,25 @@ def run_server():
             os.path.join(get_base_path(), "errors.txt"), "a", encoding="utf-8"
         )
 
-    uvicorn.run(app, host=config["server"]["host"], port=config["server"]["port"])
+
+def start_server():
+    """Start FastAPI in a thread and return once it is accepting requests"""
+    # Must come first: creating uvicorn.Config sets up logging to these streams
+    redirect_output_to_files()
+
+    host, port = config["server"]["host"], config["server"]["port"]
+    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    deadline = time.monotonic() + STARTUP_TIMEOUT
+    while not server.started:
+        if not thread.is_alive() or time.monotonic() > deadline:
+            raise RuntimeError(
+                f"PC Remote could not start on port {port}. "
+                "Another program, or another copy of PC Remote, may be using it."
+            )
+        time.sleep(0.1)
 
 
 def notify_startup():
@@ -191,7 +245,7 @@ def notify_startup():
 if __name__ == "__main__":
     try:
         initialize()
-        threading.Thread(target=run_server, daemon=True).start()
+        start_server()
         notify_startup()
         run_tray()
     except Exception as e:
