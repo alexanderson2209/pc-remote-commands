@@ -111,6 +111,13 @@ def test_write_clipboard(client, fake_clipboard, text):
     fake_clipboard.write.assert_called_once_with(text)
 
 
+def test_write_clipboard_without_content_type(client, fake_clipboard):
+    response = client.post("/clipboard", headers=AUTH, content='{"text": "hi"}')
+    assert "content-type" not in response.request.headers
+    assert response.status_code == 200
+    fake_clipboard.write.assert_called_once_with("hi")
+
+
 @pytest.mark.parametrize("body", [{}, {"text": None}, {"text": 5}, []])
 def test_write_clipboard_rejects_bad_body(client, fake_clipboard, body):
     response = client.post("/clipboard", headers=AUTH, json=body)

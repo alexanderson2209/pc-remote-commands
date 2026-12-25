@@ -23,7 +23,9 @@ from os_support import (
     show_mac_error,
 )
 
-app = FastAPI()
+# Accept JSON without a Content-Type header, which some simple clients leave out.
+# The strict check stops web pages posting to servers that need no key; ours does.
+app = FastAPI(strict_content_type=False)
 
 # Global vars initialized later
 config = None
