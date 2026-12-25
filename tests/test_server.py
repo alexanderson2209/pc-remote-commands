@@ -6,6 +6,7 @@ import time
 
 import pytest
 import yaml
+from fastapi.testclient import TestClient
 from pyperclip import PyperclipException
 
 import server
@@ -68,6 +69,38 @@ def test_unsafe_keys_are_refused(key):
 
 def test_private_key_is_accepted():
     assert server.validate_auth_key("something private") == "something private"
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "latin-1"])
+def test_accented_key_works_however_the_client_encodes_it(monkeypatch, encoding):
+    monkeypatch.setattr(server, "auth_key", "clé")
+    # TestClient always sends UTF-8, so pass what the server would receive instead
+    received = "clé".encode(encoding).decode("latin-1")
+    assert server.is_authorized(received)
+    assert not server.is_authorized(received + "x")
+
+
+def test_spaces_around_the_key_are_ignored():
+    # HTTP removes them from the header, so they would lock everyone out
+    assert server.validate_auth_key(" private\n") == "private"
+    with pytest.raises(ValueError, match="auth_key"):
+        server.validate_auth_key(" change-me ")
+
+
+@pytest.mark.parametrize("headers,reads_body", [({}, False), (AUTH, True)])
+def test_body_is_not_read_without_the_key(client, headers, reads_body):
+    read = []
+
+    async def app(scope, receive, send):
+        async def counting_receive():
+            read.append(True)
+            return await receive()
+
+        await server.app(scope, counting_receive, send)
+
+    response = TestClient(app).post("/clipboard", headers=headers, json={"text": "x"})
+    assert response.status_code == (200 if reads_body else 401)
+    assert bool(read) == reads_body
 
 
 # === Clipboard ===
@@ -181,6 +214,33 @@ def test_only_configured_commands_run(client):
         assert client.post(f"/run/{name}", headers=AUTH).status_code == 404
 
 
+@pytest.mark.parametrize(
+    "entry", [None, "echo hi", {"description": "x"}, {"command": 5}, {"command": " "}]
+)
+def test_command_without_command_text_is_explained(client, config_dir, entry):
+    write_config(config_dir, {"broken": entry, "hello": {"command": "echo hello"}})
+    server.initialize()
+    response = client.post("/run/broken", headers=AUTH)
+    assert response.status_code == 500
+    assert "broken has no valid" in response.json()["detail"]
+    assert client.post("/run/hello", headers=AUTH).status_code == 200
+
+    # Correcting it works without a restart, like adding a command
+    write_config(config_dir, {"broken": {"command": "echo fixed"}})
+    assert client.post("/run/broken", headers=AUTH).json()["output"] == "fixed"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no process groups")
+def test_timeout_when_a_detached_program_holds_the_output(client, monkeypatch):
+    code = (
+        "import subprocess, sys; "
+        "subprocess.Popen(['sleep', '3'], start_new_session=True)"
+    )
+    server.allowed_commands["detached"] = {"command": python_command(code)}
+    monkeypatch.setattr(server, "COMMAND_TIMEOUT", 1)
+    assert client.post("/run/detached", headers=AUTH).status_code == 504
+
+
 # === Config ===
 def test_new_command_is_picked_up_without_restart(client, config_dir):
     assert client.post("/run/new", headers=AUTH).status_code == 404
@@ -201,6 +261,54 @@ def test_bad_reload_keeps_the_working_config(client, config_dir):
     assert client.post("/run/missing", headers=AUTH).status_code == 500
     assert server.auth_key == KEY
     assert client.post("/run/hello", headers=AUTH).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "server: [unclosed",
+        "",
+        "server:\ncommands: {}",
+        'server: {auth_key: "rotated"}',
+        'server: {auth_key: "rotated"}\ncommands: [hello]',
+        None,
+    ],
+    ids=["bad yaml", "empty", "no server", "no commands", "list", "deleted"],
+)
+def test_broken_config_is_explained_and_changes_nothing(
+    client, config_dir, caplog, content
+):
+    path = config_dir / "config.yaml"
+    path.unlink() if content is None else path.write_text(content)
+    response = client.post("/run/missing", headers=AUTH)
+    assert response.status_code == 500
+    assert "config.yaml could not be reloaded" in response.json()["detail"]
+    assert "Could not reload config.yaml" in caplog.text
+    assert server.auth_key == KEY
+    assert client.post("/run/hello", headers=AUTH).status_code == 200
+
+
+def test_blank_commands_section_means_no_commands(client, config_dir):
+    path = config_dir / "config.yaml"
+    path.write_text(f"server: {{auth_key: {KEY}}}\ncommands:\n")
+    server.initialize()
+    assert client.post("/run/hello", headers=AUTH).status_code == 404
+
+
+@pytest.mark.parametrize("name", ["off", "on", "yes", "no", "1", "007", "null"])
+def test_command_names_need_no_quotes(client, config_dir, name):
+    (config_dir / "config.yaml").write_text(
+        f"server: {{auth_key: {KEY}}}\ncommands:\n  {name}: {{command: echo ran}}\n"
+    )
+    assert client.post(f"/run/{name}", headers=AUTH).json()["output"] == "ran"
+
+
+def test_config_can_share_settings_between_commands(client, config_dir):
+    (config_dir / "config.yaml").write_text(
+        f"server: {{auth_key: {KEY}}}\ncommands:\n"
+        "  a: &a {command: echo ran}\n  b: {<<: *a, description: same}\n"
+    )
+    assert client.post("/run/b", headers=AUTH).json()["output"] == "ran"
 
 
 def test_missing_config_is_an_error(config_dir):

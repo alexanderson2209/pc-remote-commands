@@ -137,8 +137,10 @@ def kill_process_tree(process: subprocess.Popen):
         try:
             # start_new_session makes the shell's pid the group id
             os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass  # already exited
+        except (ProcessLookupError, PermissionError):
+            # Already exited. macOS says "not permitted" if the shell has exited but
+            # a program it started in another group still holds its output open.
+            pass
         return
 
     subprocess.run(

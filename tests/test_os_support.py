@@ -224,8 +224,9 @@ def test_posix_kill(load_os_support, monkeypatch, platform):
     monkeypatch.setattr(signal, "SIGKILL", 9, raising=False)
     module.kill_process_tree(SimpleNamespace(pid=42))
     killpg.assert_called_once_with(42, 9)
-    killpg.side_effect = ProcessLookupError  # it exited just before
-    module.kill_process_tree(SimpleNamespace(pid=42))
+    for already_exited in (ProcessLookupError, PermissionError):
+        killpg.side_effect = already_exited
+        module.kill_process_tree(SimpleNamespace(pid=42))
 
 
 def test_windows_kill(windows, monkeypatch, run):

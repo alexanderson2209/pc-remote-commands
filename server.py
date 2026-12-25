@@ -1,3 +1,4 @@
+import logging
 import os
 import secrets
 import shutil
@@ -7,7 +8,8 @@ import yaml
 import threading
 import time
 import subprocess
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
 import uvicorn
 from pyperclip import PyperclipException
 from copy_to_clipboard import copy_to_clipboard, retrieve_from_clipboard
@@ -60,6 +62,17 @@ def get_icon_folder():
     )
 
 
+class ConfigLoader(yaml.SafeLoader):
+    """Read names as text; YAML turns an unquoted off, yes or 1 into other types"""
+
+    def construct_mapping(self, node, deep=False):
+        self.flatten_mapping(node)  # expand any "<<" before it becomes plain text
+        for key, _ in node.value:
+            if isinstance(key, yaml.ScalarNode):
+                key.tag = "tag:yaml.org,2002:str"
+        return super().construct_mapping(node, deep)
+
+
 def load_server_config():
     """Load YAML config from disk"""
     config_path = os.path.join(get_base_path(), "config.yaml")
@@ -69,12 +82,14 @@ def load_server_config():
             os.path.join(sys._MEIPASS, "config.example.mac.yaml"), config_path
         )
     with open(config_path, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f)
+        return yaml.load(f, Loader=ConfigLoader)
 
 
 def validate_auth_key(key):
     """Reject keys that would leave the server effectively unprotected"""
-    if not isinstance(key, str) or not key.strip() or key in PUBLIC_AUTH_KEYS:
+    # HTTP drops spaces around a header, so a key with them could never match
+    key = key.strip() if isinstance(key, str) else ""
+    if not key or key in PUBLIC_AUTH_KEYS:
         raise ValueError(
             "Set server.auth_key in config.yaml to a private, quoted string "
             "(it is currently blank, not a string, or a published default)."
@@ -86,19 +101,50 @@ def initialize():
     """Initialize global state from config"""
     global config, auth_key, allowed_commands
     new_config = load_server_config()
-    auth_key = validate_auth_key(new_config["server"]["auth_key"])
-    config = new_config
-    allowed_commands = config["commands"]
+    if not isinstance(new_config, dict) or not isinstance(
+        new_config.get("server"), dict
+    ):
+        raise ValueError("config.yaml needs a server section with an auth_key.")
+    new_key = validate_auth_key(new_config["server"].get("auth_key"))
+    if "commands" not in new_config:
+        raise ValueError("config.yaml needs a commands section.")
+    new_commands = new_config["commands"]
+    if new_commands is None:
+        new_commands = {}  # "commands:" with nothing under it
+    if not isinstance(new_commands, dict):
+        raise ValueError("Each command in config.yaml needs a name, like the examples.")
+
+    # Only once everything is valid, so a bad reload changes nothing
+    config, auth_key, allowed_commands = new_config, new_key, new_commands
+
+
+def is_authorized(sent_key: str | None) -> bool:
+    if not auth_key or sent_key is None:
+        return False
+    # Headers arrive decoded as Latin-1. Some clients, such as curl, send UTF-8,
+    # so also compare the original bytes.
+    return any(
+        secrets.compare_digest(sent, auth_key.encode())
+        for sent in (sent_key.encode(), sent_key.encode("latin-1"))
+    )
 
 
 def require_auth(x_auth_key: str | None = Header(default=None)):
     """Reject requests without the configured X-Auth-Key header"""
-    if (
-        not auth_key
-        or x_auth_key is None
-        or not secrets.compare_digest(x_auth_key.encode(), auth_key.encode())
-    ):
+    if not is_authorized(x_auth_key):
         raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+@app.middleware("http")
+async def check_key_before_reading_body(request: Request, call_next):
+    """Reject uploads early: FastAPI reads the whole body before require_auth runs,
+    so without this anyone could use up the memory without knowing the key.
+    """
+    if request.method not in ("GET", "HEAD") and not is_authorized(
+        request.headers.get("x-auth-key")
+    ):
+        return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+    return await call_next(request)
 
 
 @app.get("/")
@@ -132,22 +178,46 @@ def from_clipboard():
     return {"status": "success", "clipboard_contents": clipboard_contents}
 
 
+def find_command(command_name: str) -> str | None:
+    """Return the shell command to run, or None if it is missing or unusable"""
+    cmd_config = allowed_commands.get(command_name)
+    command = cmd_config.get("command") if isinstance(cmd_config, dict) else None
+    return command if isinstance(command, str) and command.strip() else None
+
+
+def reload_config():
+    """Load config.yaml again, keeping the current config if it has a mistake"""
+    try:
+        initialize()
+    except (OSError, ValueError, yaml.YAMLError) as e:
+        logging.getLogger("uvicorn.error").error("Could not reload config.yaml: %s", e)
+        raise HTTPException(
+            status_code=500,
+            detail="Command not found, and config.yaml could not be reloaded. "
+            "The reason is in the log on the PC.",
+        ) from e
+
+
 @app.post("/run/{command_name}", dependencies=[Depends(require_auth)])
 def run_command(command_name: str):
     """Endpoint to execute allowed commands"""
-    # Find command config
-    cmd_config = allowed_commands.get(command_name)
+    command = find_command(command_name)
 
     # If missing, reload config and retry
-    if not cmd_config:
-        initialize()
-        cmd_config = allowed_commands.get(command_name)
-        if not cmd_config:
+    if command is None:
+        reload_config()
+        command = find_command(command_name)
+    if command is None:
+        if command_name in allowed_commands:
             raise HTTPException(
-                status_code=404, detail="Command not found even after reloading config."
+                status_code=500,
+                detail=f'{command_name} has no valid "command" text in config.yaml',
             )
+        raise HTTPException(
+            status_code=404, detail="Command not found even after reloading config."
+        )
 
-    return run_shell_command(cmd_config["command"], command_name)
+    return run_shell_command(command, command_name)
 
 
 def run_shell_command(cmd: str, command_name: str):
